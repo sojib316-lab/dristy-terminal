@@ -1,5 +1,9 @@
 package com.example.ui.screens
 
+import android.net.Uri
+import android.util.Log
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -66,7 +70,6 @@ import com.example.data.local.KeyMetadataEntity
 import com.example.data.local.ProxyType
 import com.example.data.local.ServerGroupEntity
 import com.example.data.local.ServerProfileEntity
-import com.example.ui.LocalSafDocumentController
 import com.example.ui.components.DristyCard
 import com.example.ui.components.DristyTopBar
 import com.example.ui.components.EmptyStatePanel
@@ -77,6 +80,7 @@ import com.example.ui.theme.CyanAccent
 import com.example.ui.theme.EmeraldPrimary
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.viewmodel.TestConnectionUiState
+import com.example.util.SafDocumentHelper
 import java.util.UUID
 
 @Composable
@@ -92,15 +96,40 @@ fun ServerListScreen(
     onToggleFavorite: (String) -> Unit,
     onTestConnection: (ServerProfileEntity) -> Unit,
     onSaveGroup: (name: String, colorHex: String, description: String) -> Unit,
+    onExportConfig: (Uri) -> Unit,
+    onImportConfig: (Uri) -> Unit,
+    onBeforeLaunchPicker: () -> Unit = {},
+    onPickerError: (String) -> Unit = {},
     testState: TestConnectionUiState,
     onResetTestState: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val safController = LocalSafDocumentController.current
     var searchQuery by remember { mutableStateOf("") }
     var selectedGroupId by remember { mutableStateOf<String?>(null) }
     var onlyFavorites by remember { mutableStateOf(false) }
     var showAddGroupDialog by remember { mutableStateOf(false) }
+
+    val importLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            Log.d("DristyPicker", "File selected: $uri")
+            onImportConfig(uri)
+        } else {
+            Log.d("DristyPicker", "Server config import cancelled")
+        }
+    }
+
+    val exportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) {
+            Log.d("DristyPicker", "File selected: $uri")
+            onExportConfig(uri)
+        } else {
+            Log.d("DristyPicker", "Server config export cancelled")
+        }
+    }
 
     val filtered = remember(servers, searchQuery, selectedGroupId, onlyFavorites, favorites) {
         servers.filter { srv ->
@@ -122,10 +151,36 @@ fun ServerListScreen(
                 title = "Servers",
                 subtitle = "${servers.size} saved hosts • ${groups.size} groups",
                 actions = {
-                    IconButton(onClick = { safController.importServerConfigJson() }) {
+                    IconButton(
+                        onClick = {
+                            Log.d("DristyPicker", "Browse button clicked")
+                            onBeforeLaunchPicker()
+                            try {
+                                Log.d("DristyPicker", "Launching document picker")
+                                importLauncher.launch(arrayOf("*/*"))
+                            } catch (e: Exception) {
+                                Log.e("DristyPicker", "File picker error", e)
+                                onPickerError(SafDocumentHelper.formatPickerLaunchError(e))
+                            }
+                        },
+                        modifier = Modifier.testTag("server_import_json_button")
+                    ) {
                         Icon(Icons.Default.Download, contentDescription = "Import config JSON")
                     }
-                    IconButton(onClick = { safController.exportServerConfigJson("dristy-servers-config.json") }) {
+                    IconButton(
+                        onClick = {
+                            Log.d("DristyPicker", "Browse button clicked")
+                            onBeforeLaunchPicker()
+                            try {
+                                Log.d("DristyPicker", "Launching document picker")
+                                exportLauncher.launch("dristy-servers-config.json")
+                            } catch (e: Exception) {
+                                Log.e("DristyPicker", "File picker error", e)
+                                onPickerError(SafDocumentHelper.formatPickerLaunchError(e))
+                            }
+                        },
+                        modifier = Modifier.testTag("server_export_json_button")
+                    ) {
                         Icon(Icons.Default.Upload, contentDescription = "Export config JSON (no secrets)")
                     }
                 }

@@ -1,5 +1,9 @@
 package com.example.ui.screens
 
+import android.net.Uri
+import android.util.Log
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -49,7 +53,6 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.ssh.SessionConnectionState
 import com.example.ssh.SshSessionUiModel
-import com.example.ui.LocalSafDocumentController
 import com.example.ui.components.DristyCard
 import com.example.ui.components.DristyTopBar
 import com.example.ui.components.StatusPill
@@ -60,6 +63,7 @@ import com.example.ui.theme.EmeraldPrimary
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.viewmodel.KeyImportUiState
 import com.example.ui.viewmodel.KeyValidationUiStatus
+import com.example.util.SafDocumentHelper
 
 @Composable
 fun SshAuthScreen(
@@ -196,12 +200,26 @@ fun PemKeyImportScreen(
     onAliasChange: (String) -> Unit,
     onRawKeyChange: (String) -> Unit,
     onPassphraseChange: (String) -> Unit,
+    onFileSelected: (Uri) -> Unit,
+    onPickerCancelled: () -> Unit,
+    onPickerError: (String) -> Unit,
+    onBeforeLaunchPicker: () -> Unit = {},
     onValidateAndSaveKey: () -> Unit,
     onQuickConnectEc2: (host: String, port: Int, username: String, keyId: String, passphrase: String?) -> Unit,
     onSaveEc2Profile: (keyId: String, host: String, port: Int, username: String) -> Unit,
     onBack: () -> Unit
 ) {
-    val safController = LocalSafDocumentController.current
+    val filePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            Log.d("DristyPicker", "File selected: $uri")
+            onFileSelected(uri)
+        } else {
+            Log.d("DristyPicker", "File selection cancelled")
+            onPickerCancelled()
+        }
+    }
 
     // EC2 Connection Section
     var ec2Host by remember { mutableStateOf("") }
@@ -237,8 +255,18 @@ fun PemKeyImportScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Button(
-                        onClick = { safController.pickKeyFile() },
-                        enabled = !state.isLoadingFile && !state.isSaving,
+                        onClick = {
+                            Log.d("DristyPicker", "Browse button clicked")
+                            onBeforeLaunchPicker()
+                            try {
+                                Log.d("DristyPicker", "Launching document picker")
+                                filePickerLauncher.launch(arrayOf("*/*"))
+                            } catch (e: Exception) {
+                                Log.e("DristyPicker", "File picker error", e)
+                                onPickerError(SafDocumentHelper.formatPickerLaunchError(e))
+                            }
+                        },
+                        enabled = !state.isLoadingFile,
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(48.dp)
@@ -315,7 +343,20 @@ fun PemKeyImportScreen(
                                 }
                                 KeyValidationUiStatus.Idle -> Unit
                             }
+                            if (!state.errorMessage.isNullOrBlank()) {
+                                Text(
+                                    text = state.errorMessage,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = CoralDanger
+                                )
+                            }
                         }
+                    } else if (!state.errorMessage.isNullOrBlank()) {
+                        Text(
+                            text = state.errorMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = CoralDanger
+                        )
                     }
                 }
             }
@@ -352,10 +393,6 @@ fun PemKeyImportScreen(
                     .fillMaxWidth()
                     .testTag("pem_passphrase_input")
             )
-
-            if (!state.errorMessage.isNullOrBlank()) {
-                Text(state.errorMessage, style = MaterialTheme.typography.bodySmall, color = CoralDanger)
-            }
 
             Button(
                 onClick = onValidateAndSaveKey,

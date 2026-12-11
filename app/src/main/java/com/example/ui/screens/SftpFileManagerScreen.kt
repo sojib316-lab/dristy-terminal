@@ -1,5 +1,9 @@
 package com.example.ui.screens
 
+import android.net.Uri
+import android.util.Log
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -76,7 +80,6 @@ import com.example.data.local.TransferHistoryEntity
 import com.example.data.local.TransferStatus
 import com.example.ssh.RemoteFileEntry
 import com.example.ssh.TransferJobItem
-import com.example.ui.LocalSafDocumentController
 import com.example.ui.components.DristyCard
 import com.example.ui.components.DristyTopBar
 import com.example.ui.components.EmptyStatePanel
@@ -87,6 +90,7 @@ import com.example.ui.theme.EmeraldPrimary
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.viewmodel.RemoteEditorState
 import com.example.ui.viewmodel.SftpUiState
+import com.example.util.SafDocumentHelper
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -104,7 +108,11 @@ fun SftpFileManagerScreen(
     onCreateFolder: (String) -> Unit,
     onRenameOrMove: (RemoteFileEntry, String) -> Unit,
     onDeleteEntries: (List<RemoteFileEntry>) -> Unit,
+    onUploadUris: (List<Uri>) -> Unit,
     onPrepareDownload: (RemoteFileEntry) -> Unit,
+    onCompleteDownload: (Uri?) -> Unit,
+    onBeforeLaunchPicker: () -> Unit = {},
+    onPickerError: (String) -> Unit = {},
     onCancelTransfer: (String) -> Unit,
     onRetryTransfer: (String) -> Unit,
     onOpenEditor: (RemoteFileEntry) -> Unit,
@@ -114,12 +122,33 @@ fun SftpFileManagerScreen(
     onNavigateServers: () -> Unit,
     onBack: () -> Unit
 ) {
-    val safController = LocalSafDocumentController.current
     var selectedTab by remember { mutableIntStateOf(0) }
     var showNewFolderDialog by remember { mutableStateOf(false) }
     var renameTarget by remember { mutableStateOf<RemoteFileEntry?>(null) }
     var moveTarget by remember { mutableStateOf<RemoteFileEntry?>(null) }
     var deleteConfirmEntries by remember { mutableStateOf<List<RemoteFileEntry>?>(null) }
+
+    val uploadLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            Log.d("DristyPicker", "File selected: ${uris.joinToString()}")
+            onUploadUris(uris)
+        } else {
+            Log.d("DristyPicker", "SFTP upload file selection cancelled")
+        }
+    }
+
+    val downloadLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("*/*")
+    ) { uri ->
+        if (uri != null) {
+            Log.d("DristyPicker", "File selected: $uri")
+        } else {
+            Log.d("DristyPicker", "SFTP download destination cancelled")
+        }
+        onCompleteDownload(uri)
+    }
 
     LaunchedEffect(Unit) {
         if (sftpState is SftpUiState.NoSession || sftpState is SftpUiState.Error) {
@@ -140,7 +169,20 @@ fun SftpFileManagerScreen(
                         IconButton(onClick = { showNewFolderDialog = true }) {
                             Icon(Icons.Default.CreateNewFolder, contentDescription = "New Folder")
                         }
-                        IconButton(onClick = { safController.pickSftpUploadFiles() }) {
+                        IconButton(
+                            onClick = {
+                                Log.d("DristyPicker", "Browse button clicked")
+                                onBeforeLaunchPicker()
+                                try {
+                                    Log.d("DristyPicker", "Launching document picker")
+                                    uploadLauncher.launch(arrayOf("*/*"))
+                                } catch (e: Exception) {
+                                    Log.e("DristyPicker", "File picker error", e)
+                                    onPickerError(SafDocumentHelper.formatPickerLaunchError(e))
+                                }
+                            },
+                            modifier = Modifier.testTag("sftp_upload_button")
+                        ) {
                             Icon(Icons.Default.Upload, contentDescription = "Upload files")
                         }
                         IconButton(onClick = { onLoadDirectory(readyState.currentPath) }) {
@@ -288,8 +330,16 @@ fun SftpFileManagerScreen(
                                         }
                                     },
                                     onDownload = {
+                                        Log.d("DristyPicker", "Browse button clicked")
                                         onPrepareDownload(entry)
-                                        safController.createSftpDownloadFile(entry.name)
+                                        onBeforeLaunchPicker()
+                                        try {
+                                            Log.d("DristyPicker", "Launching document picker")
+                                            downloadLauncher.launch(entry.name)
+                                        } catch (e: Exception) {
+                                            Log.e("DristyPicker", "File picker error", e)
+                                            onPickerError(SafDocumentHelper.formatPickerLaunchError(e))
+                                        }
                                     },
                                     onEditText = { onOpenEditor(entry) },
                                     onRename = { renameTarget = entry },

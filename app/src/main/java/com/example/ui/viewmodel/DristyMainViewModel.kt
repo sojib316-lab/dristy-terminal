@@ -2,8 +2,10 @@ package com.example.ui.viewmodel
 
 import android.content.Context
 import android.net.Uri
+import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import com.example.data.local.AuthType
 import com.example.data.local.ConnectionHistoryEntity
 import com.example.data.local.DristyRepository
@@ -311,10 +313,12 @@ class DristyMainViewModel(
     }
 
     fun onKeyPickerError(message: String) {
+        container.biometricLockManager.clearBackgroundLockSuppression()
         _keyImportState.value = _keyImportState.value.copy(
             isLoadingFile = false,
             errorMessage = message
         )
+        _statusBanner.value = message
     }
 
     fun onKeyFilePicked(context: Context, uri: Uri) {
@@ -325,46 +329,59 @@ class DristyMainViewModel(
             savedKey = null
         )
         viewModelScope.launch(Dispatchers.IO) {
-            val readResult = SafDocumentHelper.readTextDocument(
-                context = appContext,
-                uri = uri,
-                maxBytes = SafDocumentHelper.DEFAULT_MAX_KEY_BYTES,
-                fallbackName = "ssh-key.pem"
-            )
-            readResult.fold(
-                onSuccess = { doc ->
-                    val current = _keyImportState.value
-                    val nextAlias = if (current.alias == "AWS EC2 Key" || current.alias.isBlank()) {
-                        doc.fileName.substringBeforeLast('.').ifBlank { doc.fileName }
-                    } else {
-                        current.alias
+            try {
+                val readResult = SafDocumentHelper.readTextDocument(
+                    context = appContext,
+                    uri = uri,
+                    maxBytes = SafDocumentHelper.DEFAULT_MAX_KEY_BYTES,
+                    fallbackName = "ssh-key.pem"
+                )
+                readResult.fold(
+                    onSuccess = { doc ->
+                        val current = _keyImportState.value
+                        val nextAlias = if (current.alias == "AWS EC2 Key" || current.alias.isBlank()) {
+                            doc.fileName.substringBeforeLast('.').ifBlank { doc.fileName }
+                        } else {
+                            current.alias
+                        }
+                        val inspection = keyManager.inspectKey(
+                            doc.textContent,
+                            current.passphrase.takeIf { it.isNotEmpty() }
+                        )
+                        val (status, err) = mapInspectionToUi(doc.textContent, inspection)
+                        _keyImportState.value = _keyImportState.value.copy(
+                            alias = nextAlias,
+                            rawKeyText = doc.textContent,
+                            importedFileName = doc.fileName,
+                            importedFileSizeBytes = doc.sizeBytes,
+                            isLoadingFile = false,
+                            validationStatus = status,
+                            errorMessage = err,
+                            savedKey = null
+                        )
+                    },
+                    onFailure = { e ->
+                        Log.e("DristyPicker", "File picker error", e)
+                        val (fileName, _) = SafDocumentHelper.queryDisplayNameAndSize(appContext, uri, "selected file")
+                        _keyImportState.value = _keyImportState.value.copy(
+                            importedFileName = fileName,
+                            isLoadingFile = false,
+                            validationStatus = KeyValidationUiStatus.Invalid(e.message ?: "Failed to read file."),
+                            errorMessage = e.message ?: "Unable to read the selected key file."
+                        )
                     }
-                    val inspection = keyManager.inspectKey(
-                        doc.textContent,
-                        current.passphrase.takeIf { it.isNotEmpty() }
-                    )
-                    val (status, err) = mapInspectionToUi(doc.textContent, inspection)
-                    _keyImportState.value = _keyImportState.value.copy(
-                        alias = nextAlias,
-                        rawKeyText = doc.textContent,
-                        importedFileName = doc.fileName,
-                        importedFileSizeBytes = doc.sizeBytes,
-                        isLoadingFile = false,
-                        validationStatus = status,
-                        errorMessage = err,
-                        savedKey = null
-                    )
-                },
-                onFailure = { e ->
-                    val (fileName, _) = SafDocumentHelper.queryDisplayNameAndSize(appContext, uri, "selected file")
-                    _keyImportState.value = _keyImportState.value.copy(
-                        importedFileName = fileName,
-                        isLoadingFile = false,
-                        validationStatus = KeyValidationUiStatus.Invalid(e.message ?: "Failed to read file."),
-                        errorMessage = e.message ?: "Unable to read the selected key file."
-                    )
-                }
-            )
+                )
+            } catch (ce: CancellationException) {
+                _keyImportState.value = _keyImportState.value.copy(isLoadingFile = false)
+                throw ce
+            } catch (t: Throwable) {
+                Log.e("DristyPicker", "File picker error", t)
+                _keyImportState.value = _keyImportState.value.copy(
+                    isLoadingFile = false,
+                    validationStatus = KeyValidationUiStatus.Invalid(t.message ?: "Unexpected error"),
+                    errorMessage = t.message ?: "Unable to process selected file."
+                )
+            }
         }
     }
 
@@ -377,53 +394,64 @@ class DristyMainViewModel(
         }
         _keyImportState.value = state.copy(isSaving = true, errorMessage = null)
         viewModelScope.launch(Dispatchers.IO) {
-            val passphrase = state.passphrase.takeIf { it.isNotEmpty() }
-            val inspection = keyManager.inspectKey(state.rawKeyText, passphrase)
-            when (inspection) {
-                is KeyInspectionResult.Valid -> {
-                    val info = inspection.info
-                    val meta = KeyMetadataEntity(
-                        id = UUID.randomUUID().toString(),
-                        alias = state.alias.trim().ifEmpty { "SSH Key (${info.keyType})" },
-                        keyType = info.keyType,
-                        keyFormat = info.keyFormat,
-                        bitLength = info.bitLength,
-                        fingerprintSha256 = info.fingerprintSha256,
-                        hasPassphrase = info.isPassphraseProtected,
-                        sourceType = sourceType
-                    )
-                    repository.saveKeyMetadata(meta, state.rawKeyText, passphrase)
-                    _keyImportState.value = _keyImportState.value.copy(
-                        isSaving = false,
-                        validationStatus = KeyValidationUiStatus.ValidPrivateKey(info),
-                        errorMessage = null,
-                        savedKey = meta
-                    )
-                    _statusBanner.value = "Key imported securely to Android Keystore vault"
+            try {
+                val passphrase = state.passphrase.takeIf { it.isNotEmpty() }
+                val inspection = keyManager.inspectKey(state.rawKeyText, passphrase)
+                when (inspection) {
+                    is KeyInspectionResult.Valid -> {
+                        val info = inspection.info
+                        val meta = KeyMetadataEntity(
+                            id = UUID.randomUUID().toString(),
+                            alias = state.alias.trim().ifEmpty { "SSH Key (${info.keyType})" },
+                            keyType = info.keyType,
+                            keyFormat = info.keyFormat,
+                            bitLength = info.bitLength,
+                            fingerprintSha256 = info.fingerprintSha256,
+                            hasPassphrase = info.isPassphraseProtected,
+                            sourceType = sourceType
+                        )
+                        repository.saveKeyMetadata(meta, state.rawKeyText, passphrase)
+                        _keyImportState.value = _keyImportState.value.copy(
+                            isSaving = false,
+                            validationStatus = KeyValidationUiStatus.ValidPrivateKey(info),
+                            errorMessage = null,
+                            savedKey = meta
+                        )
+                        _statusBanner.value = "Key imported securely to Android Keystore vault"
+                    }
+                    is KeyInspectionResult.PassphraseRequired -> {
+                        _keyImportState.value = _keyImportState.value.copy(
+                            isSaving = false,
+                            validationStatus = KeyValidationUiStatus.PassphraseRequired(
+                                keyManager.detectKeyFormatLabel(state.rawKeyText)
+                            ),
+                            errorMessage = "This private key is passphrase-protected. Enter the passphrase and tap Validate & Encrypt again."
+                        )
+                    }
+                    is KeyInspectionResult.PublicKeyOnly -> {
+                        _keyImportState.value = _keyImportState.value.copy(
+                            isSaving = false,
+                            validationStatus = KeyValidationUiStatus.PublicKeyOnly(inspection.info),
+                            errorMessage = "Public key (${inspection.info.keyType}) cannot be used as an SSH login identity. Select the matching private key (.pem, .ppk, or OpenSSH private key)."
+                        )
+                    }
+                    is KeyInspectionResult.Invalid -> {
+                        _keyImportState.value = _keyImportState.value.copy(
+                            isSaving = false,
+                            validationStatus = KeyValidationUiStatus.Invalid(inspection.reason),
+                            errorMessage = inspection.reason
+                        )
+                    }
                 }
-                is KeyInspectionResult.PassphraseRequired -> {
-                    _keyImportState.value = _keyImportState.value.copy(
-                        isSaving = false,
-                        validationStatus = KeyValidationUiStatus.PassphraseRequired(
-                            keyManager.detectKeyFormatLabel(state.rawKeyText)
-                        ),
-                        errorMessage = "This private key is passphrase-protected. Enter the passphrase and tap Validate & Encrypt again."
-                    )
-                }
-                is KeyInspectionResult.PublicKeyOnly -> {
-                    _keyImportState.value = _keyImportState.value.copy(
-                        isSaving = false,
-                        validationStatus = KeyValidationUiStatus.PublicKeyOnly(inspection.info),
-                        errorMessage = "Public key (${inspection.info.keyType}) cannot be used as an SSH login identity. Select the matching private key (.pem, .ppk, or OpenSSH private key)."
-                    )
-                }
-                is KeyInspectionResult.Invalid -> {
-                    _keyImportState.value = _keyImportState.value.copy(
-                        isSaving = false,
-                        validationStatus = KeyValidationUiStatus.Invalid(inspection.reason),
-                        errorMessage = inspection.reason
-                    )
-                }
+            } catch (ce: CancellationException) {
+                _keyImportState.value = _keyImportState.value.copy(isSaving = false)
+                throw ce
+            } catch (t: Throwable) {
+                Log.e("DristyPicker", "File picker error", t)
+                _keyImportState.value = _keyImportState.value.copy(
+                    isSaving = false,
+                    errorMessage = t.message ?: "Failed to save key to Android Keystore vault."
+                )
             }
         }
     }

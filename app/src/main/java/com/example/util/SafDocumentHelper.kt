@@ -1,5 +1,6 @@
 package com.example.util
 
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -186,6 +187,19 @@ object SafDocumentHelper {
             Result.failure(IOException("Failed to write '$fileName': ${ioe.message ?: "I/O error"}", ioe))
         } catch (e: Exception) {
             Result.failure(IllegalStateException("Unexpected error writing '$fileName': ${e.message ?: "Unknown error"}", e))
+        }
+    }
+
+    fun formatPickerLaunchError(error: Throwable): String {
+        return when (error) {
+            is ActivityNotFoundException ->
+                "No system file picker app is available on this device to select documents."
+            is SecurityException ->
+                "Document picker permission was denied by the system."
+            is IllegalStateException ->
+                "Unable to open document picker right now. Please try again."
+            else ->
+                error.message ?: "Unable to launch system document picker."
         }
     }
 }

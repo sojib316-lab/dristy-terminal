@@ -1,5 +1,9 @@
 package com.example.ui.screens
 
+import android.net.Uri
+import android.util.Log
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -55,7 +59,6 @@ import com.example.data.local.TerminalSettingsEntity
 import com.example.data.local.TerminalThemeId
 import com.example.security.BiometricCapability
 import com.example.terminal.TerminalColorPalettes
-import com.example.ui.LocalSafDocumentController
 import com.example.ui.components.DristyCard
 import com.example.ui.components.DristyTopBar
 import com.example.ui.components.EmptyStatePanel
@@ -65,16 +68,41 @@ import com.example.ui.theme.CoralDanger
 import com.example.ui.theme.CyanAccent
 import com.example.ui.theme.EmeraldPrimary
 import com.example.ui.theme.JetBrainsMonoFontFamily
+import com.example.util.SafDocumentHelper
 
 @Composable
 fun SettingsScreen(
     settings: TerminalSettingsEntity,
     onUpdateSettings: ((TerminalSettingsEntity) -> TerminalSettingsEntity) -> Unit,
+    onExportConfig: (Uri) -> Unit,
+    onImportConfig: (Uri) -> Unit,
+    onBeforeLaunchPicker: () -> Unit = {},
+    onPickerError: (String) -> Unit = {},
     onOpenSecurityVault: () -> Unit,
     onBack: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
-    val safController = LocalSafDocumentController.current
+    val importLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            Log.d("DristyPicker", "File selected: $uri")
+            onImportConfig(uri)
+        } else {
+            Log.d("DristyPicker", "Settings config import cancelled")
+        }
+    }
+
+    val exportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) {
+            Log.d("DristyPicker", "File selected: $uri")
+            onExportConfig(uri)
+        } else {
+            Log.d("DristyPicker", "Settings config export cancelled")
+        }
+    }
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
@@ -203,16 +231,40 @@ fun SettingsScreen(
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                             OutlinedButton(
-                                onClick = { safController.importServerConfigJson() },
-                                modifier = Modifier.weight(1f)
+                                onClick = {
+                                    Log.d("DristyPicker", "Browse button clicked")
+                                    onBeforeLaunchPicker()
+                                    try {
+                                        Log.d("DristyPicker", "Launching document picker")
+                                        importLauncher.launch(arrayOf("*/*"))
+                                    } catch (e: Exception) {
+                                        Log.e("DristyPicker", "File picker error", e)
+                                        onPickerError(SafDocumentHelper.formatPickerLaunchError(e))
+                                    }
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("settings_import_json_button")
                             ) {
                                 Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(6.dp))
                                 Text("Import JSON")
                             }
                             Button(
-                                onClick = { safController.exportServerConfigJson("dristy-config.json") },
-                                modifier = Modifier.weight(1f)
+                                onClick = {
+                                    Log.d("DristyPicker", "Browse button clicked")
+                                    onBeforeLaunchPicker()
+                                    try {
+                                        Log.d("DristyPicker", "Launching document picker")
+                                        exportLauncher.launch("dristy-config.json")
+                                    } catch (e: Exception) {
+                                        Log.e("DristyPicker", "File picker error", e)
+                                        onPickerError(SafDocumentHelper.formatPickerLaunchError(e))
+                                    }
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("settings_export_json_button")
                             ) {
                                 Icon(Icons.Default.Upload, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(6.dp))
