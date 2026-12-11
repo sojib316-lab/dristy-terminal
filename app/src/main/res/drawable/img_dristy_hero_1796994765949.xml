@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="400dp"
+    android:height="240dp"
+    android:viewportWidth="400"
+    android:viewportHeight="240">
+    <!-- Terminal window -->
+    <path
+        android:pathData="M20,20 h360 a12,12 0 0 1 12,12 v176 a12,12 0 0 1 -12,12 h-360 a12,12 0 0 1 -12,-12 v-176 a12,12 0 0 1 12,-12 z"
+        android:fillColor="#0B1731" />
+    <!-- Title bar -->
+    <path
+        android:pathData="M20,20 h360 a12,12 0 0 1 12,12 v20 h-384 v-20 a12,12 0 0 1 12,-12 z"
+        android:fillColor="#13294D" />
+    <path android:pathData="M36,36 m-6,0 a6,6 0 1,0 12,0 a6,6 0 1,0 -12,0" android:fillColor="#EF4444" />
+    <path android:pathData="M58,36 m-6,0 a6,6 0 1,0 12,0 a6,6 0 1,0 -12,0" android:fillColor="#F59E0B" />
+    <path android:pathData="M80,36 m-6,0 a6,6 0 1,0 12,0 a6,6 0 1,0 -12,0" android:fillColor="#22C55E" />
+    <!-- Prompt > -->
+    <path
+        android:pathData="M44,84 L74,110 L44,136"
+        android:strokeWidth="11"
+        android:strokeColor="#22C55E"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:fillColor="#00000000" />
+    <!-- Command line -->
+    <path
+        android:pathData="M92,128 L210,128"
+        android:strokeWidth="11"
+        android:strokeColor="#38BDF8"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000" />
+    <!-- Output lines -->
+    <path android:pathData="M44,164 L300,164" android:strokeWidth="9" android:strokeColor="#475569" android:strokeLineCap="round" android:fillColor="#00000000" />
+    <path android:pathData="M44,190 L240,190" android:strokeWidth="9" android:strokeColor="#334155" android:strokeLineCap="round" android:fillColor="#00000000" />
+</vector>
