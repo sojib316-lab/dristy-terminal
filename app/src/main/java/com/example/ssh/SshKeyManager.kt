@@ -32,9 +32,17 @@ data class InspectedSshKey(
     val publicKeyOpenSsh: String
 )
 
+data class InspectedSshPublicKey(
+    val keyType: String,
+    val bitLength: Int,
+    val fingerprintSha256: String,
+    val comment: String?
+)
+
 sealed class KeyInspectionResult {
     data class Valid(val info: InspectedSshKey) : KeyInspectionResult()
     data object PassphraseRequired : KeyInspectionResult()
+    data class PublicKeyOnly(val info: InspectedSshPublicKey) : KeyInspectionResult()
     data class Invalid(val reason: String) : KeyInspectionResult()
 }
 
@@ -54,6 +62,7 @@ class SshKeyManager {
             trimmed.contains("BEGIN RSA PRIVATE KEY") -> "PEM"
             trimmed.contains("BEGIN EC PRIVATE KEY") -> "PEM"
             trimmed.contains("BEGIN DSA PRIVATE KEY") -> "PEM"
+            looksLikePublicKey(trimmed) -> "PUBLIC_KEY"
             else -> "UNKNOWN"
         }
     }
@@ -79,13 +88,34 @@ class SshKeyManager {
         if (trimmed.isEmpty()) {
             return KeyInspectionResult.Invalid("Key content is empty.")
         }
+
+        // Handle .pub / public-only keys gracefully before private-key parsing
+        tryParseOpenSshPublicKey(trimmed)?.let { pubInfo ->
+            return KeyInspectionResult.PublicKeyOnly(pubInfo)
+        }
+        if (trimmed.contains("BEGIN PUBLIC KEY") ||
+            trimmed.contains("BEGIN RSA PUBLIC KEY") ||
+            trimmed.contains("BEGIN SSH2 PUBLIC KEY")
+        ) {
+            return KeyInspectionResult.PublicKeyOnly(
+                InspectedSshPublicKey(
+                    keyType = "PUBLIC KEY",
+                    bitLength = 0,
+                    fingerprintSha256 = computeRawSha256Fingerprint(trimmed.toByteArray(Charsets.UTF_8)),
+                    comment = null
+                )
+            )
+        }
+
         val format = runCatching {
             KeyProviderUtil.detectKeyFileFormat(trimmed, false)
         }.getOrElse {
             return KeyInspectionResult.Invalid("Unrecognized SSH private key format.")
         }
         if (format == KeyFormat.Unknown) {
-            return KeyInspectionResult.Invalid("Unsupported or malformed private key.")
+            return KeyInspectionResult.Invalid(
+                "Unsupported or invalid SSH key file. Expected .pem (PEM/PKCS#8), OpenSSH private key, or .ppk."
+            )
         }
 
         val client = SSHClient()
@@ -129,6 +159,71 @@ class SshKeyManager {
         } finally {
             runCatching { client.close() }
         }
+    }
+
+    private fun looksLikePublicKey(trimmed: String): Boolean {
+        val prefixes = listOf(
+            "ssh-ed25519 ", "ssh-rsa ", "ssh-dss ",
+            "ecdsa-sha2-nistp256 ", "ecdsa-sha2-nistp384 ", "ecdsa-sha2-nistp521 ",
+            "sk-ssh-ed25519@", "sk-ecdsa-sha2-nistp256@"
+        )
+        return prefixes.any { trimmed.startsWith(it) } ||
+            trimmed.contains("BEGIN PUBLIC KEY") ||
+            trimmed.contains("BEGIN RSA PUBLIC KEY") ||
+            trimmed.contains("BEGIN SSH2 PUBLIC KEY")
+    }
+
+    private fun tryParseOpenSshPublicKey(trimmed: String): InspectedSshPublicKey? {
+        val firstLine = trimmed.lineSequence().firstOrNull { it.isNotBlank() }?.trim() ?: return null
+        val parts = firstLine.split(Regex("\\s+"), limit = 3)
+        if (parts.size < 2) return null
+        val prefix = parts[0]
+        val supportedPrefixes = setOf(
+            "ssh-ed25519", "ssh-rsa", "ssh-dss",
+            "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521"
+        )
+        if (prefix !in supportedPrefixes) return null
+
+        val blob = runCatching { Base64.getDecoder().decode(parts[1]) }.getOrNull() ?: return null
+        if (blob.isEmpty()) return null
+
+        val pubKey = runCatching {
+            Buffer.PlainBuffer(blob).readPublicKey()
+        }.getOrNull()
+
+        val algo = when {
+            pubKey is RSAPublicKey -> "RSA"
+            pubKey is ECPublicKey -> "ECDSA"
+            prefix == "ssh-ed25519" -> "ED25519"
+            prefix == "ssh-rsa" -> "RSA"
+            prefix.startsWith("ecdsa-sha2") -> "ECDSA"
+            else -> prefix.uppercase()
+        }
+        val bits = when (pubKey) {
+            is RSAPublicKey -> pubKey.modulus.bitLength()
+            is ECPublicKey -> pubKey.params.curve.field.fieldSize
+            else -> when (prefix) {
+                "ssh-ed25519" -> 256
+                "ecdsa-sha2-nistp256" -> 256
+                "ecdsa-sha2-nistp384" -> 384
+                "ecdsa-sha2-nistp521" -> 521
+                else -> 0
+            }
+        }
+        val fp = if (pubKey != null) computeSha256Fingerprint(pubKey) else computeRawSha256Fingerprint(blob)
+        val comment = parts.getOrNull(2)?.trim()?.takeIf { it.isNotEmpty() }
+        return InspectedSshPublicKey(
+            keyType = algo,
+            bitLength = bits,
+            fingerprintSha256 = fp,
+            comment = comment
+        )
+    }
+
+    private fun computeRawSha256Fingerprint(blob: ByteArray): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(blob)
+        val b64 = Base64.getEncoder().withoutPadding().encodeToString(digest)
+        return "SHA256:$b64"
     }
 
     private fun hasEncryptedHeader(rawKey: String): Boolean {

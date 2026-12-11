@@ -2,7 +2,6 @@ package com.example.ui.viewmodel
 
 import android.content.Context
 import android.net.Uri
-import android.provider.OpenableColumns
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.ai.AiStreamEvent
@@ -18,6 +17,7 @@ import com.example.monitoring.ServerToolAction
 import com.example.ssh.ActivePortForward
 import com.example.ssh.RemoteFileEntry
 import com.example.ssh.TransferJobItem
+import com.example.util.SafDocumentHelper
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -75,6 +75,12 @@ class OperationsViewModel(
 
     private val _editorState = MutableStateFlow(RemoteEditorState())
     val editorState: StateFlow<RemoteEditorState> = _editorState.asStateFlow()
+
+    private val _pendingDownloadEntry = MutableStateFlow<RemoteFileEntry?>(null)
+    val pendingDownloadEntry: StateFlow<RemoteFileEntry?> = _pendingDownloadEntry.asStateFlow()
+
+    private val _sftpBanner = MutableStateFlow<String?>(null)
+    val sftpBanner: StateFlow<String?> = _sftpBanner.asStateFlow()
 
     val activeTransfers: StateFlow<List<TransferJobItem>> = sftpManager.transferQueue
     val transferHistory: StateFlow<List<TransferHistoryEntity>> = repository.transfers
@@ -177,25 +183,74 @@ class OperationsViewModel(
         }
     }
 
+    fun clearSftpBanner() {
+        _sftpBanner.value = null
+    }
+
+    fun reportSftpPickerError(message: String) {
+        _sftpBanner.value = message
+    }
+
+    fun prepareDownload(entry: RemoteFileEntry) {
+        _pendingDownloadEntry.value = entry
+    }
+
+    fun clearPendingDownload() {
+        _pendingDownloadEntry.value = null
+    }
+
+    fun completePendingDownload(targetUri: Uri?) {
+        val entry = _pendingDownloadEntry.value
+        _pendingDownloadEntry.value = null
+        if (targetUri == null || entry == null) return
+        downloadEntryToUri(entry, targetUri)
+    }
+
     fun uploadFromUris(context: Context, uris: List<Uri>) {
-        val ready = _sftpState.value as? SftpUiState.Ready ?: return
-        val (profile, client) = sessionManager.getAnyConnectedClient() ?: return
+        if (uris.isEmpty()) return
+        val ready = _sftpState.value as? SftpUiState.Ready
+        val active = sessionManager.getAnyConnectedClient()
+        if (ready == null || active == null) {
+            _sftpBanner.value = "Connect to an active SSH session before uploading files."
+            return
+        }
+        val (profile, client) = active
+        val appContext = context.applicationContext
+        var queuedCount = 0
         for (uri in uris) {
-            val (name, size) = queryDisplayNameAndSize(context, uri)
-            sftpManager.enqueueUpload(
-                sshClient = client,
-                serverId = profile.id,
-                serverName = profile.name,
-                localUri = uri,
-                fileName = name,
-                remoteDir = ready.currentPath,
-                totalBytes = size
-            )
+            runCatching {
+                SafDocumentHelper.tryTakePersistableReadPermission(appContext, uri)
+                val (name, size) = SafDocumentHelper.queryDisplayNameAndSize(
+                    context = appContext,
+                    uri = uri,
+                    fallbackName = "upload.bin"
+                )
+                sftpManager.enqueueUpload(
+                    sshClient = client,
+                    serverId = profile.id,
+                    serverName = profile.name,
+                    localUri = uri,
+                    fileName = name,
+                    remoteDir = ready.currentPath,
+                    totalBytes = size
+                )
+                queuedCount++
+            }.onFailure { err ->
+                _sftpBanner.value = err.message ?: "Unable to open selected file for upload."
+            }
+        }
+        if (queuedCount > 0) {
+            _sftpBanner.value = "Queued $queuedCount file(s) for SFTP upload"
         }
     }
 
     fun downloadEntryToUri(entry: RemoteFileEntry, targetUri: Uri) {
-        val (profile, client) = sessionManager.getAnyConnectedClient() ?: return
+        val active = sessionManager.getAnyConnectedClient()
+        if (active == null) {
+            _sftpBanner.value = "SSH session disconnected before download started."
+            return
+        }
+        val (profile, client) = active
         sftpManager.enqueueDownload(
             sshClient = client,
             serverId = profile.id,
@@ -203,6 +258,7 @@ class OperationsViewModel(
             remoteEntry = entry,
             targetUri = targetUri
         )
+        _sftpBanner.value = "Downloading ${entry.name}..."
     }
 
     fun cancelTransfer(id: String) = sftpManager.cancelTransfer(id)
@@ -266,20 +322,6 @@ class OperationsViewModel(
 
     fun closeRemoteEditor() {
         _editorState.value = RemoteEditorState()
-    }
-
-    private fun queryDisplayNameAndSize(context: Context, uri: Uri): Pair<String, Long> {
-        var name = uri.lastPathSegment?.substringAfterLast('/') ?: "upload.bin"
-        var size = 0L
-        context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-            if (cursor.moveToFirst()) {
-                val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
-                if (nameIdx >= 0) name = cursor.getString(nameIdx) ?: name
-                if (sizeIdx >= 0) size = cursor.getLong(sizeIdx)
-            }
-        }
-        return name to size
     }
 
     // ---- Port Forwarding Operations ----

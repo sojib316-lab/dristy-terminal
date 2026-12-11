@@ -1,7 +1,5 @@
 package com.example.ui.screens
 
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -31,6 +29,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -44,15 +43,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
-import com.example.data.local.KeyMetadataEntity
-import com.example.data.local.KeySourceType
 import com.example.ssh.SessionConnectionState
 import com.example.ssh.SshSessionUiModel
+import com.example.ui.LocalSafDocumentController
 import com.example.ui.components.DristyCard
 import com.example.ui.components.DristyTopBar
 import com.example.ui.components.StatusPill
@@ -61,6 +58,8 @@ import com.example.ui.theme.CoralDanger
 import com.example.ui.theme.CyanAccent
 import com.example.ui.theme.EmeraldPrimary
 import com.example.ui.theme.JetBrainsMonoFontFamily
+import com.example.ui.viewmodel.KeyImportUiState
+import com.example.ui.viewmodel.KeyValidationUiStatus
 
 @Composable
 fun SshAuthScreen(
@@ -193,51 +192,21 @@ fun SshAuthScreen(
 
 @Composable
 fun PemKeyImportScreen(
-    onInspectAndSaveKey: (
-        alias: String,
-        rawKeyContent: String,
-        passphrase: String?,
-        sourceType: KeySourceType,
-        onResult: (Result<KeyMetadataEntity>) -> Unit
-    ) -> Unit,
+    state: KeyImportUiState,
+    onAliasChange: (String) -> Unit,
+    onRawKeyChange: (String) -> Unit,
+    onPassphraseChange: (String) -> Unit,
+    onValidateAndSaveKey: () -> Unit,
     onQuickConnectEc2: (host: String, port: Int, username: String, keyId: String, passphrase: String?) -> Unit,
     onSaveEc2Profile: (keyId: String, host: String, port: Int, username: String) -> Unit,
     onBack: () -> Unit
 ) {
-    val context = LocalContext.current
-    var alias by remember { mutableStateOf("AWS EC2 Key") }
-    var rawKeyText by remember { mutableStateOf("") }
-    var passphrase by remember { mutableStateOf("") }
-    var pickedFileName by remember { mutableStateOf<String?>(null) }
-    var isSaving by remember { mutableStateOf(false) }
-    var errorMessage by remember { mutableStateOf<String?>(null) }
-    var savedKey by remember { mutableStateOf<KeyMetadataEntity?>(null) }
+    val safController = LocalSafDocumentController.current
 
     // EC2 Connection Section
     var ec2Host by remember { mutableStateOf("") }
     var ec2Port by remember { mutableStateOf("22") }
     var ec2Username by remember { mutableStateOf("ubuntu") }
-
-    val safPicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri != null) {
-            runCatching {
-                val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                    ?: error("Could not read selected file")
-                val text = bytes.toString(Charsets.UTF_8)
-                rawKeyText = text
-                val fileName = uri.lastPathSegment?.substringAfterLast('/') ?: "ec2-key.pem"
-                pickedFileName = fileName
-                if (alias == "AWS EC2 Key" || alias.isBlank()) {
-                    alias = fileName.substringBeforeLast('.')
-                }
-                errorMessage = null
-            }.onFailure {
-                errorMessage = it.message ?: "Failed to read key file"
-            }
-        }
-    }
 
     Scaffold(
         topBar = {
@@ -263,27 +232,97 @@ fun PemKeyImportScreen(
                         Text("Zero-Exposure Keystore Storage", style = MaterialTheme.typography.titleMedium)
                     }
                     Text(
-                        "Imported .pem, .ppk, OpenSSH, and PKCS#8 keys are encrypted using Android Keystore AES-256-GCM. Keys never leave your device or get sent to AI.",
+                        "Imported .pem, .ppk, .key, OpenSSH, and PKCS#8 keys are encrypted using Android Keystore AES-256-GCM. Keys never leave your device or get sent to AI.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Button(
-                        onClick = { safPicker.launch(arrayOf("*/*")) },
+                        onClick = { safController.pickKeyFile() },
+                        enabled = !state.isLoadingFile && !state.isSaving,
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(48.dp)
                             .testTag("pick_pem_file_button")
                     ) {
-                        Icon(Icons.Default.FileOpen, contentDescription = null)
-                        Spacer(Modifier.width(8.dp))
-                        Text(pickedFileName?.let { "Selected: $it" } ?: "Pick .pem / .ppk / Key via Android Files")
+                        if (state.isLoadingFile) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.width(8.dp))
+                            Text("Reading Key File...")
+                        } else {
+                            Icon(Icons.Default.FileOpen, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                state.importedFileName?.let { "Browse Another File ($it)" }
+                                    ?: "Browse .pem / .ppk / Key File"
+                            )
+                        }
+                    }
+
+                    if (state.isLoadingFile) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+
+                    if (state.importedFileName != null || state.validationStatus != KeyValidationUiStatus.Idle) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            state.importedFileName?.let { fileName ->
+                                val sizeLabel = state.importedFileSizeBytes?.takeIf { it > 0L }?.let { " ($it bytes)" } ?: ""
+                                Text(
+                                    text = "File: $fileName$sizeLabel",
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                            when (val status = state.validationStatus) {
+                                is KeyValidationUiStatus.ValidPrivateKey -> {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        StatusPill(
+                                            text = "Valid ${status.info.keyType} ${status.info.bitLength}-bit (${status.info.keyFormat})",
+                                            color = EmeraldPrimary
+                                        )
+                                    }
+                                    Text(
+                                        text = status.info.fingerprintSha256,
+                                        fontFamily = JetBrainsMonoFontFamily,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = EmeraldPrimary
+                                    )
+                                }
+                                is KeyValidationUiStatus.PassphraseRequired -> {
+                                    StatusPill(
+                                        text = "${status.formatLabel} • Passphrase Required",
+                                        color = AmberWarning
+                                    )
+                                    Text(
+                                        text = "Encrypted private key detected. Enter passphrase below, then tap Validate & Encrypt Key in Vault.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = AmberWarning
+                                    )
+                                }
+                                is KeyValidationUiStatus.PublicKeyOnly -> {
+                                    StatusPill(
+                                        text = "Public Key Only (${status.info.keyType})",
+                                        color = AmberWarning
+                                    )
+                                    Text(
+                                        text = "Selected file is a public key (${status.info.fingerprintSha256}). Select the matching private key (.pem, .ppk, or OpenSSH private key) to authenticate.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = AmberWarning
+                                    )
+                                }
+                                is KeyValidationUiStatus.Invalid -> {
+                                    StatusPill(text = "Validation Failed", color = CoralDanger)
+                                }
+                                KeyValidationUiStatus.Idle -> Unit
+                            }
+                        }
                     }
                 }
             }
 
             OutlinedTextField(
-                value = alias,
-                onValueChange = { alias = it },
+                value = state.alias,
+                onValueChange = onAliasChange,
                 label = { Text("Key Name / Alias") },
                 singleLine = true,
                 modifier = Modifier
@@ -292,8 +331,8 @@ fun PemKeyImportScreen(
             )
 
             OutlinedTextField(
-                value = rawKeyText,
-                onValueChange = { rawKeyText = it; errorMessage = null },
+                value = state.rawKeyText,
+                onValueChange = onRawKeyChange,
                 label = { Text("Private Key Contents (PEM / OpenSSH / PKCS#8 / PPK)") },
                 minLines = 5,
                 maxLines = 8,
@@ -303,8 +342,8 @@ fun PemKeyImportScreen(
             )
 
             OutlinedTextField(
-                value = passphrase,
-                onValueChange = { passphrase = it },
+                value = state.passphrase,
+                onValueChange = onPassphraseChange,
                 label = { Text("Passphrase (if key is encrypted)") },
                 leadingIcon = { Icon(Icons.Default.Lock, contentDescription = null) },
                 singleLine = true,
@@ -314,37 +353,19 @@ fun PemKeyImportScreen(
                     .testTag("pem_passphrase_input")
             )
 
-            if (!errorMessage.isNullOrBlank()) {
-                Text(errorMessage!!, style = MaterialTheme.typography.bodySmall, color = CoralDanger)
+            if (!state.errorMessage.isNullOrBlank()) {
+                Text(state.errorMessage, style = MaterialTheme.typography.bodySmall, color = CoralDanger)
             }
 
             Button(
-                onClick = {
-                    isSaving = true
-                    errorMessage = null
-                    val sourceType = when {
-                        rawKeyText.contains("PuTTY-User-Key-File") -> KeySourceType.IMPORTED_PPK
-                        pickedFileName?.endsWith(".pem", true) == true || alias.contains("ec2", true) -> KeySourceType.EC2_PEM
-                        else -> KeySourceType.IMPORTED_PEM
-                    }
-                    onInspectAndSaveKey(
-                        alias,
-                        rawKeyText,
-                        passphrase.takeIf { it.isNotEmpty() },
-                        sourceType
-                    ) { res ->
-                        isSaving = false
-                        res.onSuccess { meta -> savedKey = meta }
-                            .onFailure { err -> errorMessage = err.message ?: "Key validation failed" }
-                    }
-                },
-                enabled = rawKeyText.isNotBlank() && !isSaving,
+                onClick = onValidateAndSaveKey,
+                enabled = state.rawKeyText.isNotBlank() && !state.isLoadingFile && !state.isSaving,
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(48.dp)
                     .testTag("validate_save_pem_button")
             ) {
-                if (isSaving) {
+                if (state.isSaving) {
                     CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
                     Spacer(Modifier.width(8.dp))
                 } else {
@@ -354,7 +375,7 @@ fun PemKeyImportScreen(
                 Text("Validate & Encrypt Key in Vault")
             }
 
-            savedKey?.let { keyMeta ->
+            state.savedKey?.let { keyMeta ->
                 DristyCard(borderColor = EmeraldPrimary, modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Row(
@@ -423,7 +444,7 @@ fun PemKeyImportScreen(
                                         ec2Port.toIntOrNull() ?: 22,
                                         ec2Username.trim(),
                                         keyMeta.id,
-                                        passphrase.takeIf { it.isNotEmpty() }
+                                        state.passphrase.takeIf { it.isNotEmpty() }
                                     )
                                 },
                                 enabled = ec2Host.isNotBlank(),

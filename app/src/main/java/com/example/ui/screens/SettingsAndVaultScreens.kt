@@ -1,8 +1,5 @@
 package com.example.ui.screens
 
-import android.net.Uri
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -58,6 +55,7 @@ import com.example.data.local.TerminalSettingsEntity
 import com.example.data.local.TerminalThemeId
 import com.example.security.BiometricCapability
 import com.example.terminal.TerminalColorPalettes
+import com.example.ui.LocalSafDocumentController
 import com.example.ui.components.DristyCard
 import com.example.ui.components.DristyTopBar
 import com.example.ui.components.EmptyStatePanel
@@ -72,19 +70,11 @@ import com.example.ui.theme.JetBrainsMonoFontFamily
 fun SettingsScreen(
     settings: TerminalSettingsEntity,
     onUpdateSettings: ((TerminalSettingsEntity) -> TerminalSettingsEntity) -> Unit,
-    onExportConfig: (Uri) -> Unit,
-    onImportConfig: (Uri) -> Unit,
     onOpenSecurityVault: () -> Unit,
     onBack: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
-    val exportLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.CreateDocument("application/json")
-    ) { uri -> if (uri != null) onExportConfig(uri) }
-
-    val importLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri -> if (uri != null) onImportConfig(uri) }
+    val safController = LocalSafDocumentController.current
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
@@ -213,7 +203,7 @@ fun SettingsScreen(
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                             OutlinedButton(
-                                onClick = { importLauncher.launch(arrayOf("application/json", "text/plain")) },
+                                onClick = { safController.importServerConfigJson() },
                                 modifier = Modifier.weight(1f)
                             ) {
                                 Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -221,7 +211,7 @@ fun SettingsScreen(
                                 Text("Import JSON")
                             }
                             Button(
-                                onClick = { exportLauncher.launch("dristy-config.json") },
+                                onClick = { safController.exportServerConfigJson("dristy-config.json") },
                                 modifier = Modifier.weight(1f)
                             ) {
                                 Icon(Icons.Default.Upload, contentDescription = null, modifier = Modifier.size(16.dp))

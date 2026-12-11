@@ -16,10 +16,13 @@ import com.example.data.local.ServerProfileEntity
 import com.example.data.local.TerminalSettingsEntity
 import com.example.di.AppContainer
 import com.example.ssh.HostKeyDecision
+import com.example.ssh.InspectedSshKey
+import com.example.ssh.InspectedSshPublicKey
 import com.example.ssh.KeyInspectionResult
 import com.example.ssh.PendingHostKeyPrompt
 import com.example.ssh.PendingSecretPrompt
 import com.example.ssh.SshSessionUiModel
+import com.example.util.SafDocumentHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -36,6 +39,27 @@ sealed interface TestConnectionUiState {
     data class Success(val message: String) : TestConnectionUiState
     data class Failure(val message: String) : TestConnectionUiState
 }
+
+sealed interface KeyValidationUiStatus {
+    data object Idle : KeyValidationUiStatus
+    data class ValidPrivateKey(val info: InspectedSshKey) : KeyValidationUiStatus
+    data class PassphraseRequired(val formatLabel: String) : KeyValidationUiStatus
+    data class PublicKeyOnly(val info: InspectedSshPublicKey) : KeyValidationUiStatus
+    data class Invalid(val reason: String) : KeyValidationUiStatus
+}
+
+data class KeyImportUiState(
+    val alias: String = "AWS EC2 Key",
+    val rawKeyText: String = "",
+    val passphrase: String = "",
+    val importedFileName: String? = null,
+    val importedFileSizeBytes: Long? = null,
+    val isLoadingFile: Boolean = false,
+    val isSaving: Boolean = false,
+    val validationStatus: KeyValidationUiStatus = KeyValidationUiStatus.Idle,
+    val errorMessage: String? = null,
+    val savedKey: KeyMetadataEntity? = null
+)
 
 class DristyMainViewModel(
     private val container: AppContainer
@@ -82,6 +106,9 @@ class DristyMainViewModel(
     private val _statusBanner = MutableStateFlow<String?>(null)
     val statusBanner: StateFlow<String?> = _statusBanner.asStateFlow()
 
+    private val _keyImportState = MutableStateFlow(KeyImportUiState())
+    val keyImportState: StateFlow<KeyImportUiState> = _keyImportState.asStateFlow()
+
     init {
         viewModelScope.launch {
             val current = repository.getSettingsSnapshot()
@@ -91,6 +118,10 @@ class DristyMainViewModel(
 
     fun clearStatusBanner() {
         _statusBanner.value = null
+    }
+
+    fun reportStatusMessage(message: String) {
+        _statusBanner.value = message
     }
 
     fun completeOnboarding() {
@@ -214,19 +245,15 @@ class DristyMainViewModel(
                 overridePassphrase = overridePassphrase,
                 hostKeyPromptHandler = { challenge ->
                     val deferred = kotlinx.coroutines.CompletableDeferred<HostKeyDecision>()
-                    // Surface the same secure host key verification dialog
                     val field = PendingHostKeyPrompt("test", challenge, deferred)
-                    // Route via sessionManager's prompt flow if free
                     if (pendingHostKeyPrompt.value == null) {
                         sessionManager.resolveHostKeyPrompt(HostKeyDecision.REJECT)
                     }
-                    // Use existing known host only or prompt interactively via helper
                     val existing = repository.findKnownHost(challenge.host, challenge.port)
                     if (existing != null && existing.publicKeyBase64 == challenge.publicKeyBase64) {
                         HostKeyDecision.TRUST_AND_SAVE
                     } else {
-                        // Delegate to interactive prompt on sessionManager
-                        kotlinx.coroutines.withContext(Dispatchers.Main) {
+                        withContext(Dispatchers.Main) {
                             _interactiveTestChallenge.value = field
                         }
                         try {
@@ -257,6 +284,171 @@ class DristyMainViewModel(
         _testConnectionState.value = TestConnectionUiState.Idle
     }
 
+    // ---- Key Import & Validation ----
+
+    fun updateKeyImportAlias(alias: String) {
+        _keyImportState.value = _keyImportState.value.copy(alias = alias)
+    }
+
+    fun updateKeyImportRawText(rawText: String) {
+        _keyImportState.value = _keyImportState.value.copy(
+            rawKeyText = rawText,
+            errorMessage = null,
+            validationStatus = KeyValidationUiStatus.Idle,
+            savedKey = null
+        )
+    }
+
+    fun updateKeyImportPassphrase(passphrase: String) {
+        _keyImportState.value = _keyImportState.value.copy(
+            passphrase = passphrase,
+            errorMessage = null
+        )
+    }
+
+    fun onKeyPickerCancelled() {
+        _keyImportState.value = _keyImportState.value.copy(isLoadingFile = false)
+    }
+
+    fun onKeyPickerError(message: String) {
+        _keyImportState.value = _keyImportState.value.copy(
+            isLoadingFile = false,
+            errorMessage = message
+        )
+    }
+
+    fun onKeyFilePicked(context: Context, uri: Uri) {
+        val appContext = context.applicationContext
+        _keyImportState.value = _keyImportState.value.copy(
+            isLoadingFile = true,
+            errorMessage = null,
+            savedKey = null
+        )
+        viewModelScope.launch(Dispatchers.IO) {
+            val readResult = SafDocumentHelper.readTextDocument(
+                context = appContext,
+                uri = uri,
+                maxBytes = SafDocumentHelper.DEFAULT_MAX_KEY_BYTES,
+                fallbackName = "ssh-key.pem"
+            )
+            readResult.fold(
+                onSuccess = { doc ->
+                    val current = _keyImportState.value
+                    val nextAlias = if (current.alias == "AWS EC2 Key" || current.alias.isBlank()) {
+                        doc.fileName.substringBeforeLast('.').ifBlank { doc.fileName }
+                    } else {
+                        current.alias
+                    }
+                    val inspection = keyManager.inspectKey(
+                        doc.textContent,
+                        current.passphrase.takeIf { it.isNotEmpty() }
+                    )
+                    val (status, err) = mapInspectionToUi(doc.textContent, inspection)
+                    _keyImportState.value = _keyImportState.value.copy(
+                        alias = nextAlias,
+                        rawKeyText = doc.textContent,
+                        importedFileName = doc.fileName,
+                        importedFileSizeBytes = doc.sizeBytes,
+                        isLoadingFile = false,
+                        validationStatus = status,
+                        errorMessage = err,
+                        savedKey = null
+                    )
+                },
+                onFailure = { e ->
+                    val (fileName, _) = SafDocumentHelper.queryDisplayNameAndSize(appContext, uri, "selected file")
+                    _keyImportState.value = _keyImportState.value.copy(
+                        importedFileName = fileName,
+                        isLoadingFile = false,
+                        validationStatus = KeyValidationUiStatus.Invalid(e.message ?: "Failed to read file."),
+                        errorMessage = e.message ?: "Unable to read the selected key file."
+                    )
+                }
+            )
+        }
+    }
+
+    fun revalidateAndSaveImportedKey() {
+        val state = _keyImportState.value
+        val sourceType = when {
+            state.rawKeyText.contains("PuTTY-User-Key-File") -> KeySourceType.IMPORTED_PPK
+            state.importedFileName?.endsWith(".pem", true) == true || state.alias.contains("ec2", true) -> KeySourceType.EC2_PEM
+            else -> KeySourceType.IMPORTED_PEM
+        }
+        _keyImportState.value = state.copy(isSaving = true, errorMessage = null)
+        viewModelScope.launch(Dispatchers.IO) {
+            val passphrase = state.passphrase.takeIf { it.isNotEmpty() }
+            val inspection = keyManager.inspectKey(state.rawKeyText, passphrase)
+            when (inspection) {
+                is KeyInspectionResult.Valid -> {
+                    val info = inspection.info
+                    val meta = KeyMetadataEntity(
+                        id = UUID.randomUUID().toString(),
+                        alias = state.alias.trim().ifEmpty { "SSH Key (${info.keyType})" },
+                        keyType = info.keyType,
+                        keyFormat = info.keyFormat,
+                        bitLength = info.bitLength,
+                        fingerprintSha256 = info.fingerprintSha256,
+                        hasPassphrase = info.isPassphraseProtected,
+                        sourceType = sourceType
+                    )
+                    repository.saveKeyMetadata(meta, state.rawKeyText, passphrase)
+                    _keyImportState.value = _keyImportState.value.copy(
+                        isSaving = false,
+                        validationStatus = KeyValidationUiStatus.ValidPrivateKey(info),
+                        errorMessage = null,
+                        savedKey = meta
+                    )
+                    _statusBanner.value = "Key imported securely to Android Keystore vault"
+                }
+                is KeyInspectionResult.PassphraseRequired -> {
+                    _keyImportState.value = _keyImportState.value.copy(
+                        isSaving = false,
+                        validationStatus = KeyValidationUiStatus.PassphraseRequired(
+                            keyManager.detectKeyFormatLabel(state.rawKeyText)
+                        ),
+                        errorMessage = "This private key is passphrase-protected. Enter the passphrase and tap Validate & Encrypt again."
+                    )
+                }
+                is KeyInspectionResult.PublicKeyOnly -> {
+                    _keyImportState.value = _keyImportState.value.copy(
+                        isSaving = false,
+                        validationStatus = KeyValidationUiStatus.PublicKeyOnly(inspection.info),
+                        errorMessage = "Public key (${inspection.info.keyType}) cannot be used as an SSH login identity. Select the matching private key (.pem, .ppk, or OpenSSH private key)."
+                    )
+                }
+                is KeyInspectionResult.Invalid -> {
+                    _keyImportState.value = _keyImportState.value.copy(
+                        isSaving = false,
+                        validationStatus = KeyValidationUiStatus.Invalid(inspection.reason),
+                        errorMessage = inspection.reason
+                    )
+                }
+            }
+        }
+    }
+
+    private fun mapInspectionToUi(
+        rawText: String,
+        inspection: KeyInspectionResult
+    ): Pair<KeyValidationUiStatus, String?> {
+        return when (inspection) {
+            is KeyInspectionResult.Valid -> {
+                KeyValidationUiStatus.ValidPrivateKey(inspection.info) to null
+            }
+            is KeyInspectionResult.PassphraseRequired -> {
+                val fmt = keyManager.detectKeyFormatLabel(rawText)
+                KeyValidationUiStatus.PassphraseRequired(fmt) to null
+            }
+            is KeyInspectionResult.PublicKeyOnly -> {
+                KeyValidationUiStatus.PublicKeyOnly(inspection.info) to null
+            }
+            is KeyInspectionResult.Invalid -> {
+                KeyValidationUiStatus.Invalid(inspection.reason) to inspection.reason
+            }
+        }
+    }
+
     fun inspectAndSaveImportedKey(
         alias: String,
         rawKeyContent: String,
@@ -283,6 +475,9 @@ class DristyMainViewModel(
                 }
                 is KeyInspectionResult.PassphraseRequired -> {
                     Result.failure(Exception("This private key is encrypted. Please enter its passphrase."))
+                }
+                is KeyInspectionResult.PublicKeyOnly -> {
+                    Result.failure(Exception("Public key detected (${inspection.info.keyType}). Please select the matching private key."))
                 }
                 is KeyInspectionResult.Invalid -> {
                     Result.failure(Exception(inspection.reason))
@@ -356,31 +551,34 @@ class DristyMainViewModel(
     }
 
     fun exportConfigToUri(context: Context, uri: Uri) {
+        val appContext = context.applicationContext
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
                 val json = repository.exportServerConfigJson()
-                context.contentResolver.openOutputStream(uri)?.use { out ->
-                    out.write(json.toByteArray(Charsets.UTF_8))
-                } ?: error("Cannot write to selected file")
+                SafDocumentHelper.writeTextDocument(appContext, uri, json, "dristy-config.json").getOrThrow()
             }.onSuccess {
                 _statusBanner.value = "Exported server profiles (secrets excluded)"
             }.onFailure { e ->
-                _statusBanner.value = "Export failed: ${e.message}"
+                _statusBanner.value = "Export failed: ${e.message ?: "Unable to write file"}"
             }
         }
     }
 
     fun importConfigFromUri(context: Context, uri: Uri) {
+        val appContext = context.applicationContext
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
-                val text = context.contentResolver.openInputStream(uri)?.use {
-                    it.readBytes().toString(Charsets.UTF_8)
-                } ?: error("Cannot read selected file")
-                repository.importServerConfigJson(text)
+                val doc = SafDocumentHelper.readTextDocument(
+                    context = appContext,
+                    uri = uri,
+                    maxBytes = SafDocumentHelper.DEFAULT_MAX_CONFIG_BYTES,
+                    fallbackName = "config.json"
+                ).getOrThrow()
+                repository.importServerConfigJson(doc.textContent)
             }.onSuccess { count ->
                 _statusBanner.value = "Imported $count server profile(s)"
             }.onFailure { e ->
-                _statusBanner.value = "Import failed: ${e.message}"
+                _statusBanner.value = "Import failed: ${e.message ?: "Invalid JSON configuration"}"
             }
         }
     }

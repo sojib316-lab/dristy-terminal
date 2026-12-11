@@ -22,6 +22,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -100,12 +101,14 @@ fun DristyAppRoot(
     val pendingHostKeyPrompt by mainViewModel.pendingHostKeyPrompt.collectAsStateWithLifecycle()
     val testHostKeyPrompt by mainViewModel.interactiveTestChallenge.collectAsStateWithLifecycle()
     val pendingSecretPrompt by mainViewModel.pendingSecretPrompt.collectAsStateWithLifecycle()
+    val keyImportState by mainViewModel.keyImportState.collectAsStateWithLifecycle()
 
     val sftpState by opsViewModel.sftpState.collectAsStateWithLifecycle()
     val selectedSftpPaths by opsViewModel.selectedRemotePaths.collectAsStateWithLifecycle()
     val activeTransfers by opsViewModel.activeTransfers.collectAsStateWithLifecycle()
     val transferHistory by opsViewModel.transferHistory.collectAsStateWithLifecycle()
     val editorState by opsViewModel.editorState.collectAsStateWithLifecycle()
+    val sftpBanner by opsViewModel.sftpBanner.collectAsStateWithLifecycle()
     val portForwardRules by opsViewModel.portForwardRules.collectAsStateWithLifecycle()
     val activeForwards by opsViewModel.activeForwards.collectAsStateWithLifecycle()
     val monitoringState by opsViewModel.monitoringState.collectAsStateWithLifecycle()
@@ -118,10 +121,41 @@ fun DristyAppRoot(
 
     var lockError by remember { mutableStateOf<String?>(null) }
 
+    val fallbackSafController = rememberFallbackSafDocumentController(
+        onKeyPicked = { uri ->
+            if (uri != null) mainViewModel.onKeyFilePicked(context, uri)
+            else mainViewModel.onKeyPickerCancelled()
+        },
+        onSftpUploadsPicked = { uris ->
+            if (uris.isNotEmpty()) opsViewModel.uploadFromUris(context, uris)
+        },
+        onSftpDownloadCreated = { uri ->
+            opsViewModel.completePendingDownload(uri)
+        },
+        onConfigImported = { uri ->
+            if (uri != null) mainViewModel.importConfigFromUri(context, uri)
+        },
+        onConfigExported = { uri ->
+            if (uri != null) mainViewModel.exportConfigToUri(context, uri)
+        },
+        onError = { err -> mainViewModel.reportStatusMessage(err) }
+    )
+    val activeSafController = if (LocalSafDocumentController.current === NoOpSafDocumentController) {
+        fallbackSafController
+    } else {
+        LocalSafDocumentController.current
+    }
+
     LaunchedEffect(statusBanner) {
         val msg = statusBanner ?: return@LaunchedEffect
         snackbarHostState.showSnackbar(msg)
         mainViewModel.clearStatusBanner()
+    }
+
+    LaunchedEffect(sftpBanner) {
+        val msg = sftpBanner ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar(msg)
+        opsViewModel.clearSftpBanner()
     }
 
     val navBackStackEntry by navController.currentBackStackEntryAsState()
@@ -154,7 +188,8 @@ fun DristyAppRoot(
         }
     }
 
-    DristyTerminalTheme(darkTheme = settings.appDarkTheme) {
+    CompositionLocalProvider(LocalSafDocumentController provides activeSafController) {
+        DristyTerminalTheme(darkTheme = settings.appDarkTheme) {
         if (isAppLocked) {
             BiometricLockOverlay(
                 errorText = lockError,
@@ -320,8 +355,6 @@ fun DristyAppRoot(
                                 onToggleFavorite = mainViewModel::toggleFavorite,
                                 onTestConnection = { srv -> mainViewModel.testServerConnection(srv) },
                                 onSaveGroup = mainViewModel::saveGroup,
-                                onExportConfig = { uri -> mainViewModel.exportConfigToUri(context, uri) },
-                                onImportConfig = { uri -> mainViewModel.importConfigFromUri(context, uri) },
                                 testState = testConnectionState,
                                 onResetTestState = mainViewModel::resetTestConnectionState
                             )
@@ -374,7 +407,11 @@ fun DristyAppRoot(
 
                         composable<DristyRoute.PemKeyImport> {
                             PemKeyImportScreen(
-                                onInspectAndSaveKey = mainViewModel::inspectAndSaveImportedKey,
+                                state = keyImportState,
+                                onAliasChange = mainViewModel::updateKeyImportAlias,
+                                onRawKeyChange = mainViewModel::updateKeyImportRawText,
+                                onPassphraseChange = mainViewModel::updateKeyImportPassphrase,
+                                onValidateAndSaveKey = mainViewModel::revalidateAndSaveImportedKey,
                                 onQuickConnectEc2 = { host, port, user, keyId, pp ->
                                     val sid = mainViewModel.quickConnect(host, port, user, null, keyId, pp)
                                     navController.navigate(DristyRoute.SshAuth(sid))
@@ -461,8 +498,7 @@ fun DristyAppRoot(
                                 onCreateFolder = opsViewModel::createRemoteFolder,
                                 onRenameOrMove = opsViewModel::renameOrMoveRemote,
                                 onDeleteEntries = opsViewModel::deleteSelectedRemote,
-                                onUploadUris = { uris -> opsViewModel.uploadFromUris(context, uris) },
-                                onDownloadToUri = opsViewModel::downloadEntryToUri,
+                                onPrepareDownload = opsViewModel::prepareDownload,
                                 onCancelTransfer = opsViewModel::cancelTransfer,
                                 onRetryTransfer = opsViewModel::retryTransfer,
                                 onOpenEditor = opsViewModel::openRemoteEditor,
@@ -549,8 +585,6 @@ fun DristyAppRoot(
                             SettingsScreen(
                                 settings = settings,
                                 onUpdateSettings = mainViewModel::updateSettings,
-                                onExportConfig = { uri -> mainViewModel.exportConfigToUri(context, uri) },
-                                onImportConfig = { uri -> mainViewModel.importConfigFromUri(context, uri) },
                                 onOpenSecurityVault = { navController.navigate(DristyRoute.SecurityVault) },
                                 onBack = { navController.popBackStack() }
                             )
@@ -612,5 +646,6 @@ fun DristyAppRoot(
                 onSubmit = mainViewModel.sessionManager::resolveSecretPrompt
             )
         }
+    }
     }
 }

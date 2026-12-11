@@ -320,13 +320,27 @@ class SftpManager(
                 persistHistory(done)
             } catch (ce: CancellationException) {
                 throw ce
+            } catch (se: SecurityException) {
+                val failed = item.copy(
+                    status = TransferStatus.FAILED,
+                    errorMessage = "Permission denied accessing selected document (${se.message ?: "URI permission expired"})."
+                )
+                addOrUpdateItem(failed)
+                runCatching { persistHistory(failed) }
+            } catch (fnfe: java.io.FileNotFoundException) {
+                val failed = item.copy(
+                    status = TransferStatus.FAILED,
+                    errorMessage = "Selected document could not be opened (${fnfe.message ?: "not found"})."
+                )
+                addOrUpdateItem(failed)
+                runCatching { persistHistory(failed) }
             } catch (e: Exception) {
                 val failed = item.copy(
                     status = TransferStatus.FAILED,
                     errorMessage = e.message ?: "Transfer failed"
                 )
                 addOrUpdateItem(failed)
-                persistHistory(failed)
+                runCatching { persistHistory(failed) }
             } finally {
                 runningJobs.remove(item.id)
             }

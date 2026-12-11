@@ -20,6 +20,8 @@ class BiometricLockManager(private val context: Context) {
     val isLocked: StateFlow<Boolean> = _isLocked.asStateFlow()
 
     private var backgroundedAtMs: Long? = null
+    @Volatile
+    private var suppressNextLockForPicker: Boolean = false
 
     fun checkCapability(): BiometricCapability {
         val manager = BiometricManager.from(context)
@@ -38,11 +40,26 @@ class BiometricLockManager(private val context: Context) {
         }
     }
 
+    fun suppressNextBackgroundLock() {
+        suppressNextLockForPicker = true
+    }
+
+    fun clearBackgroundLockSuppression() {
+        suppressNextLockForPicker = false
+    }
+
     fun onBackgrounded() {
-        backgroundedAtMs = System.currentTimeMillis()
+        if (!suppressNextLockForPicker) {
+            backgroundedAtMs = System.currentTimeMillis()
+        }
     }
 
     fun onForegrounded(biometricLockEnabled: Boolean, autoLockTimeoutSec: Int) {
+        if (suppressNextLockForPicker) {
+            suppressNextLockForPicker = false
+            backgroundedAtMs = null
+            return
+        }
         if (!biometricLockEnabled) {
             _isLocked.value = false
             return

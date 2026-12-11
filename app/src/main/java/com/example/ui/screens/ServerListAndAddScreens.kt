@@ -1,7 +1,5 @@
 package com.example.ui.screens
 
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -68,6 +66,7 @@ import com.example.data.local.KeyMetadataEntity
 import com.example.data.local.ProxyType
 import com.example.data.local.ServerGroupEntity
 import com.example.data.local.ServerProfileEntity
+import com.example.ui.LocalSafDocumentController
 import com.example.ui.components.DristyCard
 import com.example.ui.components.DristyTopBar
 import com.example.ui.components.EmptyStatePanel
@@ -93,24 +92,15 @@ fun ServerListScreen(
     onToggleFavorite: (String) -> Unit,
     onTestConnection: (ServerProfileEntity) -> Unit,
     onSaveGroup: (name: String, colorHex: String, description: String) -> Unit,
-    onExportConfig: (android.net.Uri) -> Unit,
-    onImportConfig: (android.net.Uri) -> Unit,
     testState: TestConnectionUiState,
     onResetTestState: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val safController = LocalSafDocumentController.current
     var searchQuery by remember { mutableStateOf("") }
     var selectedGroupId by remember { mutableStateOf<String?>(null) }
     var onlyFavorites by remember { mutableStateOf(false) }
     var showAddGroupDialog by remember { mutableStateOf(false) }
-
-    val exportLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.CreateDocument("application/json")
-    ) { uri -> if (uri != null) onExportConfig(uri) }
-
-    val importLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri -> if (uri != null) onImportConfig(uri) }
 
     val filtered = remember(servers, searchQuery, selectedGroupId, onlyFavorites, favorites) {
         servers.filter { srv ->
@@ -132,10 +122,10 @@ fun ServerListScreen(
                 title = "Servers",
                 subtitle = "${servers.size} saved hosts • ${groups.size} groups",
                 actions = {
-                    IconButton(onClick = { importLauncher.launch(arrayOf("application/json", "text/plain")) }) {
+                    IconButton(onClick = { safController.importServerConfigJson() }) {
                         Icon(Icons.Default.Download, contentDescription = "Import config JSON")
                     }
-                    IconButton(onClick = { exportLauncher.launch("dristy-servers-config.json") }) {
+                    IconButton(onClick = { safController.exportServerConfigJson("dristy-servers-config.json") }) {
                         Icon(Icons.Default.Upload, contentDescription = "Export config JSON (no secrets)")
                     }
                 }

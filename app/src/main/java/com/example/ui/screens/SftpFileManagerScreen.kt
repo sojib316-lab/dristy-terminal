@@ -1,8 +1,5 @@
 package com.example.ui.screens
 
-import android.net.Uri
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -79,6 +76,7 @@ import com.example.data.local.TransferHistoryEntity
 import com.example.data.local.TransferStatus
 import com.example.ssh.RemoteFileEntry
 import com.example.ssh.TransferJobItem
+import com.example.ui.LocalSafDocumentController
 import com.example.ui.components.DristyCard
 import com.example.ui.components.DristyTopBar
 import com.example.ui.components.EmptyStatePanel
@@ -106,8 +104,7 @@ fun SftpFileManagerScreen(
     onCreateFolder: (String) -> Unit,
     onRenameOrMove: (RemoteFileEntry, String) -> Unit,
     onDeleteEntries: (List<RemoteFileEntry>) -> Unit,
-    onUploadUris: (List<Uri>) -> Unit,
-    onDownloadToUri: (RemoteFileEntry, Uri) -> Unit,
+    onPrepareDownload: (RemoteFileEntry) -> Unit,
     onCancelTransfer: (String) -> Unit,
     onRetryTransfer: (String) -> Unit,
     onOpenEditor: (RemoteFileEntry) -> Unit,
@@ -117,33 +114,16 @@ fun SftpFileManagerScreen(
     onNavigateServers: () -> Unit,
     onBack: () -> Unit
 ) {
+    val safController = LocalSafDocumentController.current
     var selectedTab by remember { mutableIntStateOf(0) }
     var showNewFolderDialog by remember { mutableStateOf(false) }
     var renameTarget by remember { mutableStateOf<RemoteFileEntry?>(null) }
     var moveTarget by remember { mutableStateOf<RemoteFileEntry?>(null) }
     var deleteConfirmEntries by remember { mutableStateOf<List<RemoteFileEntry>?>(null) }
-    var pendingDownloadEntry by remember { mutableStateOf<RemoteFileEntry?>(null) }
 
     LaunchedEffect(Unit) {
         if (sftpState is SftpUiState.NoSession || sftpState is SftpUiState.Error) {
             onLoadDirectory("~")
-        }
-    }
-
-    val uploadLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenMultipleDocuments()
-    ) { uris ->
-        if (uris.isNotEmpty()) onUploadUris(uris)
-    }
-
-    val downloadLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.CreateDocument("*/*")
-    ) { uri ->
-        val entry = pendingDownloadEntry
-        pendingDownloadEntry = null
-        if (uri != null && entry != null) {
-            onDownloadToUri(entry, uri)
-            selectedTab = 1
         }
     }
 
@@ -160,7 +140,7 @@ fun SftpFileManagerScreen(
                         IconButton(onClick = { showNewFolderDialog = true }) {
                             Icon(Icons.Default.CreateNewFolder, contentDescription = "New Folder")
                         }
-                        IconButton(onClick = { uploadLauncher.launch(arrayOf("*/*")) }) {
+                        IconButton(onClick = { safController.pickSftpUploadFiles() }) {
                             Icon(Icons.Default.Upload, contentDescription = "Upload files")
                         }
                         IconButton(onClick = { onLoadDirectory(readyState.currentPath) }) {
@@ -308,8 +288,8 @@ fun SftpFileManagerScreen(
                                         }
                                     },
                                     onDownload = {
-                                        pendingDownloadEntry = entry
-                                        downloadLauncher.launch(entry.name)
+                                        onPrepareDownload(entry)
+                                        safController.createSftpDownloadFile(entry.name)
                                     },
                                     onEditText = { onOpenEditor(entry) },
                                     onRename = { renameTarget = entry },
