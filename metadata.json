@@ -1,0 +1,6 @@
+{
+  "name": "Dristy Terminal",
+  "description": "Professional native Android SSH client, SFTP file manager, interactive terminal emulator, server monitor, and AI terminal assistant.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

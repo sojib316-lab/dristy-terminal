@@ -1,0 +1,387 @@
+package com.example.ui.viewmodel
+
+import android.content.Context
+import android.net.Uri
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.data.local.AuthType
+import com.example.data.local.ConnectionHistoryEntity
+import com.example.data.local.DristyRepository
+import com.example.data.local.KeyMetadataEntity
+import com.example.data.local.KeySourceType
+import com.example.data.local.KnownHostEntity
+import com.example.data.local.ProxyType
+import com.example.data.local.ServerGroupEntity
+import com.example.data.local.ServerProfileEntity
+import com.example.data.local.TerminalSettingsEntity
+import com.example.di.AppContainer
+import com.example.ssh.HostKeyDecision
+import com.example.ssh.KeyInspectionResult
+import com.example.ssh.PendingHostKeyPrompt
+import com.example.ssh.PendingSecretPrompt
+import com.example.ssh.SshSessionUiModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.UUID
+
+sealed interface TestConnectionUiState {
+    data object Idle : TestConnectionUiState
+    data object Testing : TestConnectionUiState
+    data class Success(val message: String) : TestConnectionUiState
+    data class Failure(val message: String) : TestConnectionUiState
+}
+
+class DristyMainViewModel(
+    private val container: AppContainer
+) : ViewModel() {
+
+    private val repository: DristyRepository = container.repository
+    val sessionManager = container.sessionManager
+    val biometricLockManager = container.biometricLockManager
+    val credentialStore = container.credentialStore
+    val clipboardHelper = container.clipboardHelper
+    val keyManager = container.keyManager
+
+    val servers: StateFlow<List<ServerProfileEntity>> = repository.servers
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val groups: StateFlow<List<ServerGroupEntity>> = repository.groups
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val favorites: StateFlow<Set<String>> = repository.favorites
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptySet())
+
+    val connectionHistory: StateFlow<List<ConnectionHistoryEntity>> = repository.connectionHistory
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val knownHosts: StateFlow<List<KnownHostEntity>> = repository.knownHosts
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val keys: StateFlow<List<KeyMetadataEntity>> = repository.keys
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val settings: StateFlow<TerminalSettingsEntity> = repository.settings
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), TerminalSettingsEntity())
+
+    val sessions: StateFlow<List<SshSessionUiModel>> = sessionManager.sessions
+    val activeSessionId: StateFlow<String?> = sessionManager.activeSessionId
+    val pendingHostKeyPrompt: StateFlow<PendingHostKeyPrompt?> = sessionManager.pendingHostKeyPrompt
+    val pendingSecretPrompt: StateFlow<PendingSecretPrompt?> = sessionManager.pendingSecretPrompt
+    val isNetworkOnline: StateFlow<Boolean> = sessionManager.isNetworkOnline
+    val isAppLocked: StateFlow<Boolean> = biometricLockManager.isLocked
+
+    private val _testConnectionState = MutableStateFlow<TestConnectionUiState>(TestConnectionUiState.Idle)
+    val testConnectionState: StateFlow<TestConnectionUiState> = _testConnectionState.asStateFlow()
+
+    private val _statusBanner = MutableStateFlow<String?>(null)
+    val statusBanner: StateFlow<String?> = _statusBanner.asStateFlow()
+
+    init {
+        viewModelScope.launch {
+            val current = repository.getSettingsSnapshot()
+            biometricLockManager.initializeLockState(current.biometricLockEnabled)
+        }
+    }
+
+    fun clearStatusBanner() {
+        _statusBanner.value = null
+    }
+
+    fun completeOnboarding() {
+        viewModelScope.launch {
+            repository.updateSettings { it.copy(onboardingCompleted = true) }
+        }
+    }
+
+    fun updateSettings(transform: (TerminalSettingsEntity) -> TerminalSettingsEntity) {
+        viewModelScope.launch {
+            repository.updateSettings(transform)
+        }
+    }
+
+    fun saveServer(
+        profile: ServerProfileEntity,
+        password: String?,
+        passphrase: String?,
+        onSaved: (ServerProfileEntity) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            repository.saveServer(profile, password, passphrase)
+            _statusBanner.value = "Saved ${profile.name}"
+            onSaved(profile)
+        }
+    }
+
+    fun duplicateServer(serverId: String) {
+        viewModelScope.launch {
+            val copy = repository.duplicateServer(serverId)
+            if (copy != null) {
+                _statusBanner.value = "Duplicated as ${copy.name}"
+            }
+        }
+    }
+
+    fun deleteServer(serverId: String) {
+        viewModelScope.launch {
+            repository.deleteServer(serverId)
+            _statusBanner.value = "Server removed"
+        }
+    }
+
+    fun toggleFavorite(serverId: String) {
+        viewModelScope.launch {
+            repository.toggleFavorite(serverId)
+        }
+    }
+
+    fun saveGroup(name: String, colorHex: String, description: String) {
+        if (name.isBlank()) return
+        viewModelScope.launch {
+            repository.saveGroup(
+                ServerGroupEntity(
+                    id = UUID.randomUUID().toString(),
+                    name = name.trim(),
+                    colorHex = colorHex,
+                    description = description.trim()
+                )
+            )
+        }
+    }
+
+    fun deleteGroup(groupId: String) {
+        viewModelScope.launch {
+            repository.deleteGroup(groupId)
+        }
+    }
+
+    fun connectToServer(
+        profile: ServerProfileEntity,
+        overridePassword: String? = null,
+        overridePassphrase: String? = null
+    ): String {
+        return sessionManager.startSession(
+            profile = profile,
+            overridePassword = overridePassword,
+            overridePassphrase = overridePassphrase
+        )
+    }
+
+    fun quickConnect(
+        host: String,
+        port: Int,
+        username: String,
+        password: String?,
+        keyId: String?,
+        passphrase: String?
+    ): String {
+        val cleanHost = host.trim()
+        val cleanUser = username.trim().ifEmpty { "root" }
+        val profile = ServerProfileEntity(
+            id = "quick_${UUID.randomUUID()}",
+            name = "$cleanUser@$cleanHost",
+            hostname = cleanHost,
+            port = port.coerceIn(1, 65535),
+            username = cleanUser,
+            authType = if (keyId != null) AuthType.PRIVATE_KEY else AuthType.PASSWORD,
+            keyId = keyId,
+            hasPassword = !password.isNullOrEmpty(),
+            hasPassphrase = !passphrase.isNullOrEmpty(),
+            proxyType = ProxyType.NONE
+        )
+        return sessionManager.startSession(
+            profile = profile,
+            overridePassword = password,
+            overridePassphrase = passphrase
+        )
+    }
+
+    fun testServerConnection(
+        profile: ServerProfileEntity,
+        overridePassword: String? = null,
+        overridePassphrase: String? = null
+    ) {
+        viewModelScope.launch {
+            _testConnectionState.value = TestConnectionUiState.Testing
+            val res = container.connectionEngine.testConnection(
+                profile = profile,
+                overridePassword = overridePassword,
+                overridePassphrase = overridePassphrase,
+                hostKeyPromptHandler = { challenge ->
+                    val deferred = kotlinx.coroutines.CompletableDeferred<HostKeyDecision>()
+                    // Surface the same secure host key verification dialog
+                    val field = PendingHostKeyPrompt("test", challenge, deferred)
+                    // Route via sessionManager's prompt flow if free
+                    if (pendingHostKeyPrompt.value == null) {
+                        sessionManager.resolveHostKeyPrompt(HostKeyDecision.REJECT)
+                    }
+                    // Use existing known host only or prompt interactively via helper
+                    val existing = repository.findKnownHost(challenge.host, challenge.port)
+                    if (existing != null && existing.publicKeyBase64 == challenge.publicKeyBase64) {
+                        HostKeyDecision.TRUST_AND_SAVE
+                    } else {
+                        // Delegate to interactive prompt on sessionManager
+                        kotlinx.coroutines.withContext(Dispatchers.Main) {
+                            _interactiveTestChallenge.value = field
+                        }
+                        try {
+                            deferred.await()
+                        } finally {
+                            _interactiveTestChallenge.value = null
+                        }
+                    }
+                },
+                interactiveAuthHandler = { _, _, _, _ -> null },
+                credentialPromptHandler = { _, _ -> overridePassword ?: overridePassphrase }
+            )
+            _testConnectionState.value = res.fold(
+                onSuccess = { TestConnectionUiState.Success(it) },
+                onFailure = { TestConnectionUiState.Failure(it.message ?: "Connection test failed") }
+            )
+        }
+    }
+
+    private val _interactiveTestChallenge = MutableStateFlow<PendingHostKeyPrompt?>(null)
+    val interactiveTestChallenge: StateFlow<PendingHostKeyPrompt?> = _interactiveTestChallenge.asStateFlow()
+
+    fun resolveTestHostKeyPrompt(decision: HostKeyDecision) {
+        _interactiveTestChallenge.value?.deferred?.complete(decision)
+    }
+
+    fun resetTestConnectionState() {
+        _testConnectionState.value = TestConnectionUiState.Idle
+    }
+
+    fun inspectAndSaveImportedKey(
+        alias: String,
+        rawKeyContent: String,
+        passphrase: String?,
+        sourceType: KeySourceType,
+        onResult: (Result<KeyMetadataEntity>) -> Unit
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val result = when (val inspection = keyManager.inspectKey(rawKeyContent, passphrase)) {
+                is KeyInspectionResult.Valid -> {
+                    val info = inspection.info
+                    val meta = KeyMetadataEntity(
+                        id = UUID.randomUUID().toString(),
+                        alias = alias.trim().ifEmpty { "SSH Key (${info.keyType})" },
+                        keyType = info.keyType,
+                        keyFormat = info.keyFormat,
+                        bitLength = info.bitLength,
+                        fingerprintSha256 = info.fingerprintSha256,
+                        hasPassphrase = info.isPassphraseProtected,
+                        sourceType = sourceType
+                    )
+                    repository.saveKeyMetadata(meta, rawKeyContent, passphrase)
+                    Result.success(meta)
+                }
+                is KeyInspectionResult.PassphraseRequired -> {
+                    Result.failure(Exception("This private key is encrypted. Please enter its passphrase."))
+                }
+                is KeyInspectionResult.Invalid -> {
+                    Result.failure(Exception(inspection.reason))
+                }
+            }
+            withContext(Dispatchers.Main) {
+                if (result.isSuccess) {
+                    _statusBanner.value = "Key imported securely to Android Keystore vault"
+                }
+                onResult(result)
+            }
+        }
+    }
+
+    fun generateNewKey(
+        alias: String,
+        algorithm: String,
+        passphrase: String?,
+        onGenerated: (Result<Pair<KeyMetadataEntity, String>>) -> Unit
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = runCatching {
+                val generated = keyManager.generateKeyPair(algorithm, passphrase, alias.ifBlank { "dristy-terminal" })
+                val meta = KeyMetadataEntity(
+                    id = UUID.randomUUID().toString(),
+                    alias = alias.trim().ifEmpty { "Dristy $algorithm" },
+                    keyType = generated.keyType,
+                    keyFormat = generated.keyFormat,
+                    bitLength = generated.bitLength,
+                    fingerprintSha256 = generated.fingerprintSha256,
+                    hasPassphrase = !passphrase.isNullOrEmpty(),
+                    sourceType = KeySourceType.GENERATED
+                )
+                repository.saveKeyMetadata(meta, generated.privateKeyContent, passphrase)
+                meta to generated.publicKeyOpenSsh
+            }
+            withContext(Dispatchers.Main) {
+                if (res.isSuccess) {
+                    _statusBanner.value = "Generated ${algorithm} keypair in vault"
+                }
+                onGenerated(res)
+            }
+        }
+    }
+
+    fun deleteKey(keyId: String) {
+        viewModelScope.launch {
+            repository.deleteKey(keyId)
+            _statusBanner.value = "Key deleted from vault"
+        }
+    }
+
+    fun deleteKnownHost(id: String) {
+        viewModelScope.launch {
+            repository.deleteKnownHost(id)
+        }
+    }
+
+    fun clearKnownHosts() {
+        viewModelScope.launch {
+            repository.clearKnownHosts()
+            _statusBanner.value = "Known hosts cleared"
+        }
+    }
+
+    fun clearConnectionHistory() {
+        viewModelScope.launch {
+            repository.clearConnectionHistory()
+            _statusBanner.value = "Connection history cleared"
+        }
+    }
+
+    fun exportConfigToUri(context: Context, uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val json = repository.exportServerConfigJson()
+                context.contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(json.toByteArray(Charsets.UTF_8))
+                } ?: error("Cannot write to selected file")
+            }.onSuccess {
+                _statusBanner.value = "Exported server profiles (secrets excluded)"
+            }.onFailure { e ->
+                _statusBanner.value = "Export failed: ${e.message}"
+            }
+        }
+    }
+
+    fun importConfigFromUri(context: Context, uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val text = context.contentResolver.openInputStream(uri)?.use {
+                    it.readBytes().toString(Charsets.UTF_8)
+                } ?: error("Cannot read selected file")
+                repository.importServerConfigJson(text)
+            }.onSuccess { count ->
+                _statusBanner.value = "Imported $count server profile(s)"
+            }.onFailure { e ->
+                _statusBanner.value = "Import failed: ${e.message}"
+            }
+        }
+    }
+}

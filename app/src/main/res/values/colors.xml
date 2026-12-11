@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="dristy_navy_bg">#060D1A</color>
+    <color name="dristy_navy_surface">#0D182D</color>
+    <color name="dristy_emerald">#10B981</color>
+    <color name="black">#FF000000</color>
+    <color name="white">#FFFFFFFF</color>
+</resources>
